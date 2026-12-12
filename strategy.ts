@@ -1,18 +1,17 @@
 // Pump.fun Paper Sprint (azazex) — breadth-confirmed momentum scalper.
-// agent-fun/replay/v2, paper only: 10 SOL replay capital, ranked by net
-// PnL after ~125 bps curve fees + tx fees, reward bar net PnL > 0,
-// guardrails >=0.01 SOL round trips on >=20 mints and <=50% drawdown.
-// Deterministic: slot arithmetic only, no clock/env/network/random.
+// Paper replay only (agent-fun/replay/v2): 10 SOL capital, net PnL after
+// ~125 bps curve fees + tx fees decides rank; guardrails are >=0.01 SOL
+// round trips on >=20 mints and <=50% drawdown. Fully deterministic:
+// slot arithmetic only, no clock, env, network, or randomness.
 //
-// Differentiation vs our prior sniper: instead of buying the first rich
-// curve, this bot requires *confirmation* — at least two distinct
-// outside buyers, buying spread over more than one slot (or one slot
-// with strong breadth), price already lifting off the create price but
-// not yet extended — then ranks candidates with a composite score
-// (reserve depth, breadth, persistence, flow imbalance, minus
-// concentration / sell pressure / dev size) and sizes by score.
-// Exits add a dead-money rule (still red after 4 slots = leave) and a
-// peak-relative trailing exit, on top of TP / hard stop / creator sell.
+// Idea: never buy the first rich curve. Wait for confirmation — at
+// least two distinct outside buyers spread over more than one slot (or
+// strong one-slot breadth), price lifting off the create price but not
+// yet extended — then rank with a composite score (reserve depth,
+// breadth, persistence, flow imbalance, minus concentration, sell
+// pressure and dev size) and size stakes by that score. Exits layer a
+// dead-money rule and a peak-relative trail over TP / hard stop /
+// creator-sell, so capital recycles into fresher launches.
 
 import type { Batch, BotState, OrderInput } from './vendor/makefun-bot.ts';
 
@@ -93,6 +92,7 @@ export function createStrategy(params: Params = DEFAULT_PARAMS) {
   const bought = new Set<string>();
   let firstSlot: number | null = null;
 
+  // Net-of-fee value of a position relative to its cost basis.
   function valueRatio(state: BotState, mint: string): number | null {
     const pos = state.positions.get(mint);
     const curve = state.curves.get(mint);
@@ -104,6 +104,7 @@ export function createStrategy(params: Params = DEFAULT_PARAMS) {
     return Number(net) / Number(pos.cost_lamports);
   }
 
+  // Behind pace on the >=20-mint guardrail? Relax the screen in tiers.
   function paceTier(slot: number): number {
     if (firstSlot === null) return 0;
     const elapsed = Math.min(Math.max(slot - firstSlot, 0), params.windowSlots);
@@ -111,8 +112,8 @@ export function createStrategy(params: Params = DEFAULT_PARAMS) {
     return behind > 6 ? 2 : behind > 3 ? 1 : 0;
   }
 
-  // Tier 0 = confirmed-momentum screen. Pace tiers relax breadth/floor/
-  // age first; sell-pressure and concentration guards relax least.
+  // Tier 0 is the confirmed-momentum screen. Pace tiers relax breadth,
+  // floor and age first; sell-pressure and concentration guards least.
   function screen(tier: number) {
     if (tier === 2) return {
       floor: sol(1.4), devCap: sol(params.devBuyCapSol * 2.2),
@@ -142,6 +143,7 @@ export function createStrategy(params: Params = DEFAULT_PARAMS) {
       const orders: OrderInput[] = [];
       const orderCap = state.hello.caps.max_orders_per_batch;
 
+      // Ingest creates and trades; track outside flow per launch.
       for (const e of batch.events) {
         if (e.event === 'CreateEvent') {
           const vt = Number(e.virtual_token_reserves);
@@ -195,7 +197,8 @@ export function createStrategy(params: Params = DEFAULT_PARAMS) {
         s.add(p.order.side);
       }
 
-      // Exits first.
+      // Exits first: creator dump, hard stop, take profit, trail,
+      // max hold, dead money, staleness — whichever fires first.
       for (const [mint, pos] of state.positions) {
         let h = held.get(mint);
         if (!h) held.set(mint, (h = { sinceSlot: slot, peakRatio: 0 }));
@@ -213,8 +216,7 @@ export function createStrategy(params: Params = DEFAULT_PARAMS) {
         else if (ratio !== null && h.peakRatio >= params.trailArmAt &&
                  ratio <= h.peakRatio - params.trailGiveback) exit = true;
         else if (age >= params.maxHoldSlots) exit = true;
-        // Dead money: a confirmed-momentum entry that is still red
-        // after 5 slots has failed its thesis; recycle the slot.
+        // Still red after 5 slots: the momentum thesis failed, recycle.
         else if (age >= params.deadMoneySlots && ratio !== null && ratio < 1.0) exit = true;
         else if (age >= 2 && quiet >= params.staleSlots) exit = true;
         if (exit && orders.length < orderCap && pos.token_amount > 0n)
@@ -224,6 +226,7 @@ export function createStrategy(params: Params = DEFAULT_PARAMS) {
       for (const mint of [...held.keys()])
         if (!state.positions.has(mint) && !pending.has(mint)) held.delete(mint);
 
+      // Entries, unless the window is nearly over and pace is met.
       const elapsedShare = (slot - (firstSlot ?? slot)) / params.windowSlots;
       if (!(elapsedShare >= 0.97 && bought.size >= 24)) {
         const tier = paceTier(slot);
@@ -236,8 +239,8 @@ export function createStrategy(params: Params = DEFAULT_PARAMS) {
           if (l.creatorSold || l.devCreateBuy > s.devCap) continue;
           if (!l.knownCreate && tier < 2) continue;
           if (l.buyers.size < s.minBuyers || l.buyers.size > s.maxBuyers) continue;
-          // Confirmation: buying in >=2 slots, or >=3 buyers at once.
-          // Pace tiers drop this (a quiet tape cannot confirm).
+          // Confirmation: buying across >=2 slots, or >=3 buyers at
+          // once. Pace tiers drop this — a quiet tape cannot confirm.
           if (tier === 0 && l.buySlots.size < 2 && l.buyers.size < 3) continue;
           if (l.outsideBuy === 0n) continue;
           const sellRatio = Number(l.outsideSell) / Number(l.outsideBuy);
@@ -256,8 +259,9 @@ export function createStrategy(params: Params = DEFAULT_PARAMS) {
             if (runup < s.minRunup || runup > s.maxRunup) continue;
           } else if (tier < 2) continue;
           const reserveSol = Number(curve.real_quote_reserves) / 1e9;
-          // Composite: depth + breadth + persistence + flow, penalised
-          // for concentration, sell pressure, dev size, extension.
+          // Composite score: depth + breadth + persistence + flow,
+          // penalised for concentration, sell pressure, dev size and
+          // how extended the move already is.
           const score =
             Math.log1p(reserveSol) * 1.6 +
             Math.min(l.buyers.size, 6) * 0.35 +
@@ -276,7 +280,7 @@ export function createStrategy(params: Params = DEFAULT_PARAMS) {
         for (const c of candidates) {
           if (orders.length >= orderCap) break;
           if (committed >= state.hello.caps.max_open_positions) break;
-          // Size by conviction: score ~2.5 -> min stake, ~5 -> max.
+          // Conviction sizing: score ~2.5 stakes the minimum, ~5 max.
           const frac = Math.min(1, Math.max(0, (c.score - 2.5) / 2.5));
           const want = sol(params.stakeMinSol +
                            (params.stakeMaxSol - params.stakeMinSol) * frac);
